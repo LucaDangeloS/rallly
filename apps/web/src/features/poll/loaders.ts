@@ -9,7 +9,6 @@ import {
   canUserManagePoll,
   getLastOpenPollActivityAt,
   getPoll,
-  getPollResults,
   getPollStatusCounts,
   getPolls,
   getPollWithAvailability,
@@ -21,7 +20,9 @@ import { getPollInvitePath } from "@/features/poll/invite/utils";
 import type { PollStatus } from "@/features/poll/schema";
 import { loadActiveSpaceContentScope } from "@/features/space/loaders";
 import { getUser } from "@/features/user/data";
-import { getSession } from "@/lib/auth";
+import { getSession, getSessionState } from "@/lib/auth";
+import { getPathname } from "@/lib/pathname";
+import { buildSafeRedirectUrl } from "@/lib/utils/redirect";
 
 export const loadPolls = cache(
   async ({
@@ -63,110 +64,6 @@ export const loadPoll = cache(async (pollId: string) => {
   return poll;
 });
 
-// Responses for the poll admin pages. loadPoll proves the poll is in the
-// viewer's space before any response is read; one read of the full rows per
-// request is shared by the list and the detail.
-const loadParticipantRows = cache(async (pollId: string) => {
-  await loadPoll(pollId);
-  return listPollParticipants({ pollId });
-});
-
-// The link from the response's confirmation email, for the host to hand to
-// a respondent who lost it.
-const getEditUrl = ({ pollId, token }: { pollId: string; token: string }) =>
-  shortUrl(getPollInvitePath({ pollId, token }));
-
-export const loadPollParticipants = cache(async (pollId: string) => {
-  const participants = await loadParticipantRows(pollId);
-  return participants.map(({ id, name, note, image, createdAt, token }) => ({
-    id,
-    name,
-    note,
-    image,
-    createdAt,
-    editUrl: getEditUrl({ pollId, token }),
-  }));
-});
-
-/**
- * One response with its votes, or null when it no longer exists (e.g. it
- * was deleted while its link stayed open).
- */
-export const loadOptionalPollResponse = cache(
-  async (pollId: string, participantId: string) => {
-    const participants = await loadParticipantRows(pollId);
-    const participant = participants.find(({ id }) => id === participantId);
-
-    if (!participant) {
-      return null;
-    }
-
-    const { token, userId: _userId, ...rest } = participant;
-    return { ...rest, editUrl: getEditUrl({ pollId, token }) };
-  },
-);
-
-/**
- * Every option with its vote counts, in date order.
- */
-export const loadPollResults = cache(async (pollId: string) => {
-  const [scope] = await Promise.all([
-    loadActiveSpaceContentScope(),
-    loadPoll(pollId),
-  ]);
-  const results = await getPollResults({ pollId, spaceId: scope.spaceId });
-
-  if (!results) {
-    notFound();
-  }
-
-  return results;
-});
-
-/**
- * The poll's most popular options, best first. Options nobody can attend are
- * left out, so a poll without votes has none.
- */
-export const loadPollTopOptions = cache(
-  async (pollId: string, limit: number) => {
-    const results = await loadPollResults(pollId);
-    return {
-      participantCount: results.participantCount,
-      options: results.options
-        .filter((option) => option.score > 0)
-        .sort(
-          (a, b) =>
-            b.score - a.score || a.startTime.getTime() - b.startTime.getTime(),
-        )
-        .slice(0, limit),
-    };
-  },
-);
-
-export const loadPollActivity = cache(
-  async (pollId: string, limit?: number) => {
-    const [scope] = await Promise.all([
-      loadActiveSpaceContentScope(),
-      loadPoll(pollId),
-    ]);
-    return listPollActivity({ pollId, spaceId: scope.spaceId, limit });
-  },
-);
-
-export const loadPollResponseActivity = cache(
-  async (pollId: string, participantId: string) => {
-    const [scope] = await Promise.all([
-      loadActiveSpaceContentScope(),
-      loadPoll(pollId),
-    ]);
-    return listPollActivity({
-      pollId,
-      spaceId: scope.spaceId,
-      participantId,
-    });
-  },
-);
-
 /**
  * The token from the emailed link is its own proof of scope: no session is
  * consulted, so a forwarded link acts for the response it names.
@@ -198,20 +95,25 @@ export const loadPollDetails = cache(async (pollId: string) => {
 /**
  * The poll as its host sees it: every response with its note and edit link,
  * every comment. Access is proven once here, so nothing downstream checks
- * again. Anyone else lands on the invite page, the same place a guest does.
+ * again. The callers decide what a visitor without access sees.
  */
-export const loadAdminPoll = cache(async (pollId: string) => {
-  const poll = await loadPollDetails(pollId);
+const resolveAdminPoll = cache(async (pollId: string) => {
+  const [poll, session] = await Promise.all([
+    loadPollDetails(pollId),
+    getSession(),
+  ]);
+  const user = session?.user ?? null;
 
   if (!poll) {
-    notFound();
+    return { status: "notFound", user } as const;
   }
 
-  const session = await getSession();
-  const user = session?.user;
+  if (!user) {
+    return { status: "unauthenticated", user } as const;
+  }
 
-  if (!user || !(await canUserManagePoll(user, poll))) {
-    redirect(`/invite/${pollId}`);
+  if (!(await canUserManagePoll(user, poll))) {
+    return { status: "forbidden", user } as const;
   }
 
   const [participants, comments] = await Promise.all([
@@ -220,18 +122,81 @@ export const loadAdminPoll = cache(async (pollId: string) => {
   ]);
 
   return {
-    poll,
-    // The host gets each response's edit link, the one its confirmation
-    // email carried, to hand to a respondent who left no email. Built from
-    // the same path so the two can never diverge.
-    participants: participants.map(({ token, ...participant }) => ({
-      ...participant,
-      hidden: false,
-      editUrl: shortUrl(getPollInvitePath({ pollId, token })),
-    })),
-    comments,
+    status: "ok",
     user,
-  };
+    data: {
+      poll,
+      // The host gets each response's edit link, the one its confirmation
+      // email carried, to hand to a respondent who left no email. Built from
+      // the same path so the two can never diverge.
+      participants: participants.map(({ token, ...participant }) => ({
+        ...participant,
+        hidden: false,
+        editUrl: shortUrl(getPollInvitePath({ pollId, token })),
+      })),
+      comments,
+      user,
+    },
+  } as const;
+});
+
+/**
+ * The host's poll for the guest-capable /poll/[urlId] page. Anyone without
+ * access lands on the invite page, the same place a guest does.
+ */
+export const loadAdminPoll = cache(async (pollId: string) => {
+  const result = await resolveAdminPoll(pollId);
+
+  if (result.status === "notFound") {
+    notFound();
+  }
+
+  if (result.status !== "ok") {
+    redirect(`/invite/${pollId}`);
+  }
+
+  return result.data;
+});
+
+/**
+ * The host's poll for the dashboard's /polls/[pollId] pages, which require
+ * an account: a visitor who is logged out or a guest goes to the login page
+ * and comes back here; a signed-in user who can't manage the poll gets the
+ * same 404 as a missing poll, so the page never reveals that it exists.
+ */
+export const loadManagedPoll = cache(async (pollId: string) => {
+  const data = await loadOptionalManagedPoll(pollId);
+
+  if (!data) {
+    notFound();
+  }
+
+  return data;
+});
+
+/** loadManagedPoll, or null instead of a 404. Still redirects to login. */
+export const loadOptionalManagedPoll = cache(async (pollId: string) => {
+  const [state, result] = await Promise.all([
+    getSessionState(),
+    resolveAdminPoll(pollId),
+  ]);
+
+  // An unreadable session is not "logged out": fail the render so the
+  // error boundary offers a retry instead of a login form.
+  if (state.status === "error") {
+    throw new Error("Failed to read session");
+  }
+
+  if (!result.user || result.user.isGuest) {
+    redirect(
+      buildSafeRedirectUrl({
+        destination: "/login",
+        returnUrl: await getPathname(),
+      }),
+    );
+  }
+
+  return result.status === "ok" ? result.data : null;
 });
 
 // The meeting is minted from the poll owner's account at booking, whoever
@@ -242,3 +207,13 @@ export const loadPollConferencingOptions = cache(async (pollId: string) => {
   const host = owner && !owner.isGuest ? owner : null;
   return loadConferencingOptions({ userId: host?.id ?? null });
 });
+
+export const loadPollActivity = cache(
+  async (pollId: string, limit?: number) => {
+    const [scope] = await Promise.all([
+      loadActiveSpaceContentScope(),
+      loadPoll(pollId),
+    ]);
+    return listPollActivity({ pollId, spaceId: scope.spaceId, limit });
+  },
+);
