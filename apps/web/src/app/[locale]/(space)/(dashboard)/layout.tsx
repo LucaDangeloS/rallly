@@ -10,7 +10,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@rallly/ui/sidebar";
-import { SettingsIcon } from "lucide-react";
+import { ArrowUpRightIcon, LifeBuoyIcon, SettingsIcon } from "lucide-react";
 import { Suspense } from "react";
 import { HoverPrefetchLink } from "@/components/hover-prefetch-link";
 import { PastDueAlert } from "@/features/billing/components/past-due-alert";
@@ -96,6 +96,21 @@ export default async function Layout({
                       <Trans i18nKey="settings" defaults="Settings" />
                     </SidebarMenuButton>
                   </SidebarMenuItem>
+                  <SidebarMenuItem>
+                    <SidebarMenuButton
+                      render={
+                        <a
+                          href="https://support.rallly.co"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        />
+                      }
+                    >
+                      <LifeBuoyIcon />
+                      <Trans i18nKey="support" defaults="Support" />
+                      <ArrowUpRightIcon className="ml-auto text-muted-foreground" />
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
@@ -104,11 +119,7 @@ export default async function Layout({
         {/* Bounded to the viewport so a page can own its scroll area (list
           views scroll their rows under a fixed header); other pages scroll
           the wrapper below instead of the window. */}
-        <SidebarInset
-          id="main-content"
-          tabIndex={-1}
-          className="h-svh min-w-0 bg-background"
-        >
+        <SidebarInset id="main-content" tabIndex={-1} className="h-svh min-w-0">
           <LicenseLimitWarning />
           <PastDueAlert />
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
